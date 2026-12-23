@@ -15,24 +15,31 @@
 """Reads and writes .tilt files. The main export is 'class Tilt'."""
 
 import contextlib
+import copy
 import json
-import math
 import os
 import struct
 import uuid
-from io import StringIO
+from io import BytesIO
 
-__all__ = ('Tilt', 'Sketch', 'Stroke', 'ControlPoint',
+__all__ = ('Tilt', 'Sketch', 'Stroke', 'ControlPoint', 'ControlPointColors',
+           'SymmetryTable', 'SymmetryMirror',
            'BadTilt', 'BadMetadata', 'MissingKey')
 
 # Format characters are as for struct.pack/unpack, with the addition of
-# '@' which is a 4-byte-length-prefixed data blob.
+# '@' which is a 4-byte-length-prefixed data blob, and
+# 'C' which is a length-prefixed blob holding a ControlPointColors.
+# See StrokeExtension in Open Brush's SketchWriter.cs.
 STROKE_EXTENSION_BITS = {
     0x1: ('flags', 'I'),
     0x2: ('scale', 'f'),
     0x4: ('group', 'I'),
-    0x8: ('seed', 'I'),
-    'unknown': lambda bit: ('stroke_ext_%d' % math.log(bit, 2),
+    0x8: ('seed', 'i'),
+    0x10: ('layer', 'I'),
+    0x20: ('symmetry_group', 'I'),
+    0x40: ('symmetry_pointer_index', 'i'),
+    0x10000: ('control_point_colors', 'C'),
+    'unknown': lambda bit: ('stroke_ext_%d' % (bit.bit_length() - 1),
                             'I' if (bit & 0xffff) else '@')
 }
 STROKE_EXTENSION_BY_NAME = dict(
@@ -44,7 +51,7 @@ STROKE_EXTENSION_BY_NAME = dict(
 CONTROLPOINT_EXTENSION_BITS = {
     0x1: ('pressure', 'f'),
     0x2: ('timestamp', 'I'),
-    'unknown': lambda bit: ('cp_ext_%d' % math.log(bit, 2), 'I')
+    'unknown': lambda bit: ('cp_ext_%d' % (bit.bit_length() - 1), 'I')
 }
 
 
@@ -75,14 +82,18 @@ class binfile(object):
         self.inf = inf
 
     def read(self, n):
-        return self.inf.read(n)
+        """Reads exactly n bytes, or raises BadTilt."""
+        data = self.inf.read(n)
+        if len(data) != n:
+            raise BadTilt('Unexpected end of sketch data')
+        return data
 
     def write(self, data):
         return self.inf.write(data)
 
     def read_length_prefixed(self):
         n, = self.unpack("<I")
-        return self.inf.read(n)
+        return self.read(n)
 
     def write_length_prefixed(self, data):
         self.pack("<I", len(data))
@@ -90,8 +101,7 @@ class binfile(object):
 
     def unpack(self, fmt):
         n = struct.calcsize(fmt)
-        data = self.inf.read(n)
-        return struct.unpack(fmt, data)
+        return struct.unpack(fmt, self.read(n))
 
     def pack(self, fmt, *args):
         data = struct.pack(fmt, *args)
@@ -232,7 +242,7 @@ class Tilt(object):
     @contextlib.contextmanager
     def subfile_reader(self, subfile):
         if os.path.isdir(self.filename):
-            with file(os.path.join(self.filename, subfile), 'rb') as inf:
+            with open(os.path.join(self.filename, subfile), 'rb') as inf:
                 yield inf
         else:
             from zipfile import ZipFile
@@ -244,7 +254,7 @@ class Tilt(object):
     def subfile_writer(self, subfile):
         # Kind of a large hammer, but it works
         if os.path.isdir(self.filename):
-            with file(os.path.join(self.filename, subfile), 'wb') as outf:
+            with open(os.path.join(self.filename, subfile), 'wb') as outf:
                 yield outf
         else:
             with Tilt.as_directory(self.filename) as tilt2:
@@ -256,7 +266,6 @@ class Tilt(object):
         """Return a mutable copy of the metadata.
         When the context manager exits, the updated metadata will
         validated and written to disk."""
-        import copy
         mutable_dct = copy.deepcopy(self.metadata)
         yield mutable_dct
         validate_metadata(mutable_dct)
@@ -271,7 +280,7 @@ class Tilt(object):
                 mutable_dct, ensure_ascii=True, allow_nan=False,
                 indent=2, sort_keys=True, separators=(',', ': '))
             with self.subfile_writer('metadata.json') as outf:
-                outf.write(new_contents)
+                outf.write(new_contents.encode('ascii'))
 
     @memoized_property
     def sketch(self):
@@ -302,26 +311,36 @@ def _make_ext_reader(ext_bits, ext_mask):
 
     fmt = '<' + ''.join(info[1] for info in infos)
     names = [info[0] for info in infos]
-    if '@' in fmt:
+    if '@' in fmt or 'C' in fmt:
         # struct.unpack isn't general enough to do the job
-        print(fmt, names, infos)
-        fmts = ['<' + info[1] for info in infos]
+        fmts = [info[1] for info in infos]
 
         def reader(f, fmts=fmts):
-            values = [None] * len(fmts)
-            for i, fmt in enumerate(fmts):
-                if fmt == '<@':
-                    nbytes, = struct.unpack('<I', f.read(4))
-                    values[i] = f.read(nbytes)
+            values = []
+            for fmt in fmts:
+                if fmt == '@':
+                    values.append(f.read_length_prefixed())
+                elif fmt == 'C':
+                    values.append(ControlPointColors.from_bytes(f.read_length_prefixed()))
                 else:
-                    values[i], = struct.unpack(fmt, f.read(4))
+                    values.append(f.unpack('<' + fmt)[0])
+            return values
+
+        def writer(f, values, fmts=fmts):
+            for fmt, value in zip(fmts, values):
+                if fmt in '@C':
+                    if isinstance(value, ControlPointColors):
+                        value = value.to_bytes()
+                    f.write_length_prefixed(value)
+                else:
+                    f.pack('<' + fmt, value)
     else:
         def reader(f, fmt=fmt, nbytes=len(infos) * 4):
             values = list(struct.unpack(fmt, f.read(nbytes)))
             return values
 
-    def writer(f, values, fmt=fmt):
-        return f.write(struct.pack(fmt, *values))
+        def writer(f, values, fmt=fmt):
+            return f.write(struct.pack(fmt, *values))
 
     lookup = dict((name, i) for (i, name) in enumerate(names))
     return reader, writer, lookup
@@ -343,11 +362,174 @@ def _make_cp_ext_reader(ext_mask, memo={}):
     return ret
 
 
+class ControlPointColors(object):
+    """Per-control-point colors for a stroke. Attributes:
+      .mode     How the colors combine with Stroke.brush_color: one of NONE (ignore
+                them), REPLACE, MULTIPLY or ADD
+      .colors   List of (r, g, b, a) tuples of ints in the range [0, 255], or None
+                for control points without a color of their own. Usually, but not
+                always, the same length as Stroke.controlpoints."""
+    NONE = 0
+    REPLACE = 1
+    MULTIPLY = 2
+    ADD = 3
+
+    def __init__(self, mode, colors):
+        self.mode = mode
+        self.colors = colors
+
+    @classmethod
+    def from_bytes(cls, data):
+        """Returns a ControlPointColors, or *data* itself if it isn't in the format
+        written by Open Brush releases. (Some development builds used others.)"""
+        if len(data) < 8:
+            return data
+        mode, count = struct.unpack_from('<Ii', data)
+        mask_end = 8 + (count + 7) // 8
+        if count < 0 or mask_end > len(data):
+            return data
+        mask = data[8:mask_end]
+        present = [bool(mask[i // 8] & (1 << (i % 8))) for i in range(count)]
+        if len(data) != mask_end + 4 * sum(present):
+            return data
+        packed = struct.iter_unpack('<4B', data[mask_end:])
+        inst = cls(mode, [next(packed) if p else None for p in present])
+        # Never lose anything we don't understand, eg stray bits in the mask
+        return inst if inst.to_bytes() == data else data
+
+    def to_bytes(self):
+        mask = bytearray((len(self.colors) + 7) // 8)
+        packed = []
+        for i, color in enumerate(self.colors):
+            if color is not None:
+                mask[i // 8] |= 1 << (i % 8)
+                packed.append(struct.pack('<4B', *color))
+        return struct.pack('<Ii', self.mode, len(self.colors)) + bytes(mask) + b''.join(packed)
+
+
+class SymmetryMirror(object):
+    """A mirror that strokes were drawn with. Attributes:
+      .guid       uuid.UUID identifying the mirror
+      .settings   Serialized settings, as bytes. See decode_settings()."""
+
+    # (minimum version, name, format), in file order. A 'T' is a transform: translation (3),
+    # rotation quaternion (x, y, z, w), scale. See Open Brush's SymmetrySettingsSnapshot.cs.
+    _SETTINGS = [
+        (1, 'Mode', 'i'), (1, 'CustomType', 'i'), (1, 'PointFamily', 'i'), (1, 'PointOrder', 'i'),
+        (1, 'WallpaperGroup', 'i'), (1, 'WallpaperRepeatX', 'i'), (1, 'WallpaperRepeatY', 'i'),
+        (1, 'WallpaperScale', 'f'), (1, 'WallpaperScaleX', 'f'), (1, 'WallpaperScaleY', 'f'),
+        (1, 'WallpaperSkewX', 'f'), (1, 'WallpaperSkewY', 'f'),
+        (1, 'WidgetTransform', 'T'), (1, 'Spin', '3f'),
+        (1, 'ScriptName', 'string'), (1, 'PointerTransforms', 'T[]'),
+        (2, 'TransformEach', 'T'), (2, 'TransformEachAfter', 'i'),
+        (3, 'HelicalCopies', 'i'), (3, 'HelicalAngle', 'f'), (3, 'HelicalAdvance', 'f'),
+        (4, 'SpaceGroupNumber', 'i'), (4, 'SpaceGroupRepeats', '3i'), (4, 'SpaceGroupCellSize', 'f'),
+        (5, 'LineFamily', 'i'), (5, 'LineOrder', 'i'), (5, 'LineRepeats', 'i'),
+        (5, 'LineAdvance', 'f'), (5, 'LineAngle', 'f'),
+        (6, 'PenroseSubdivisions', 'i'), (6, 'PenroseRadius', 'f'), (6, 'PenroseTiles', 'i'),
+    ]
+    SETTINGS_VERSION = 6
+
+    def __init__(self, guid, settings):
+        self.guid = guid
+        self.settings = settings
+
+    def decode_settings(self):
+        """Returns the settings as a dict, using Open Brush's names for them. Enums are
+        left as ints, and transforms are [translation, rotation, scale] as in the metadata.
+        Settings newer than the file are absent. Raises BadTilt if they can't be read."""
+        b = binfile(BytesIO(self.settings))
+
+        def read_transform():
+            v = b.unpack('<8f')
+            return [list(v[0:3]), list(v[3:7]), v[7]]
+
+        version, = b.unpack('<i')
+        if not 1 <= version <= self.SETTINGS_VERSION:
+            raise BadTilt('Unsupported symmetry settings version %s' % version)
+        ret = {}
+        for (min_version, name, fmt) in self._SETTINGS:
+            if version < min_version:
+                break
+            if fmt == 'T':
+                value = read_transform()
+            elif fmt in ('T[]', 'string'):
+                count, = b.unpack('<i')
+                if not 0 <= count <= len(self.settings):
+                    raise BadTilt('Bad symmetry settings')
+                if fmt == 'string':
+                    value = b.read(count).decode('utf-8', 'replace')
+                else:
+                    value = [read_transform() for _ in range(count)]
+            else:
+                value = b.unpack('<' + fmt)
+                value = value[0] if len(value) == 1 else list(value)
+            ret[name] = value
+        if 'TransformEachAfter' in ret:
+            ret['TransformEachAfter'] = bool(ret['TransformEachAfter'])
+        return ret
+
+
+class SymmetryTable(object):
+    """The mirrors in a sketch, and which strokes were drawn with them. Attributes:
+      .mirrors         List of tilt.SymmetryMirror
+      .group_mirrors   List of 1-based indices into .mirrors, one per symmetry group.
+                       Stroke.symmetry_group is a 1-based index into this list.
+      .active_mirror   1-based index of the mirror in use when saved, or 0 if none
+
+    Open Brush ignores the table if it has more groups than there are strokes with a
+    symmetry_group, so remove unused groups if you delete strokes."""
+    SENTINEL = 0x53594d54  # 'SYMT'
+    VERSION = 3
+
+    def __init__(self, mirrors=None, group_mirrors=None, active_mirror=0):
+        self.mirrors = mirrors if mirrors is not None else []
+        self.group_mirrors = group_mirrors if group_mirrors is not None else []
+        self.active_mirror = active_mirror
+
+    def get_mirror(self, stroke):
+        """Returns the SymmetryMirror a stroke was drawn with, or None."""
+        group = getattr(stroke, 'symmetry_group', 0)
+        if not 0 < group <= len(self.group_mirrors):
+            return None
+        mirror = self.group_mirrors[group - 1]
+        return self.mirrors[mirror - 1] if 0 < mirror <= len(self.mirrors) else None
+
+    @classmethod
+    def from_file(cls, b):
+        """Raises BadTilt if there is no table, or it's not a version we understand."""
+        if b.unpack('<Ii') != (cls.SENTINEL, cls.VERSION):
+            raise BadTilt('No supported symmetry table')
+        num_mirrors, = b.unpack('<i')
+        mirrors = []
+        for _ in range(num_mirrors):
+            guid = uuid.UUID(bytes_le=b.read(16))
+            mirrors.append(SymmetryMirror(guid, b.read_length_prefixed()))
+        num_groups, = b.unpack('<i')
+        if num_mirrors < 0 or num_groups < 0:
+            raise BadTilt('Bad symmetry table')
+        group_mirrors = [b.unpack('<I')[0] for _ in range(num_groups)]
+        return cls(mirrors, group_mirrors, b.unpack('<I')[0])
+
+    def _write(self, b):
+        b.pack('<Iii', self.SENTINEL, self.VERSION, len(self.mirrors))
+        for mirror in self.mirrors:
+            b.write(mirror.guid.bytes_le)
+            b.write_length_prefixed(mirror.settings)
+        b.pack('<i', len(self.group_mirrors))
+        for mirror in self.group_mirrors:
+            b.pack('<I', mirror)
+        b.pack('<I', self.active_mirror)
+
+
 class Sketch(object):
     """Stroke data from a .tilt file. Attributes:
       .strokes    List of tilt.Stroke instances
+      .symmetry   A tilt.SymmetryTable, or None if the sketch has no linked mirrors
       .filename   Filename if loaded from file, but usually None
-      .header     Opaque header data"""
+      .header     Opaque header data
+      .trailing_data  Any data after the strokes that wasn't understood, as bytes.
+                  It is written back unchanged."""
 
     def __init__(self, source):
         """source is either a file name, a file-like instance, or a Tilt instance."""
@@ -360,12 +542,12 @@ class Sketch(object):
             self._parse(binfile(source))
         else:
             self.filename = source
-            with file(source, 'rb') as inf:
+            with open(source, 'rb') as inf:
                 self._parse(binfile(inf))
 
     def write(self, destination):
         """destination is either a file name, a file-like instance, or a Tilt instance."""
-        tmpf = StringIO()
+        tmpf = BytesIO()
         self._write(binfile(tmpf))
         data = tmpf.getvalue()
 
@@ -375,7 +557,7 @@ class Sketch(object):
         elif hasattr(destination, 'write'):
             destination.write(data)
         else:
-            with file(destination, 'wb') as outf:
+            with open(destination, 'wb') as outf:
                 outf.write(data)
 
     def _parse(self, b):
@@ -384,8 +566,19 @@ class Sketch(object):
         self.header = list(b.unpack("<3I"))
         self.additional_header = b.read_length_prefixed()
         (num_strokes,) = b.unpack("<i")
-        assert 0 <= num_strokes < 300000, num_strokes
+        if num_strokes < 0:
+            raise BadTilt('Bad stroke count %s' % num_strokes)
         self.strokes = [Stroke.from_file(b) for i in range(num_strokes)]
+        self._parse_trailing_data(b.inf.read())
+
+    def _parse_trailing_data(self, data):
+        inf = BytesIO(data)
+        try:
+            self.symmetry = SymmetryTable.from_file(binfile(inf))
+            self.trailing_data = inf.read()
+        except BadTilt:
+            self.symmetry = None
+            self.trailing_data = data
 
     def _write(self, b):
         # b is a binfile instance.
@@ -394,6 +587,9 @@ class Sketch(object):
         b.pack("<i", len(self.strokes))
         for stroke in self.strokes:
             stroke._write(b)
+        if self.symmetry is not None:
+            self.symmetry._write(b)
+        b.write(self.trailing_data)
 
 
 class Stroke(object):
@@ -404,8 +600,18 @@ class Stroke(object):
                       get_stroke_extension('scale') to get a true size.
       .controlpoints  List of tilt.ControlPoint instances.
 
-      .flags          Wrapper around get/set_stroke_extension('flags')
-      .scale          Wrapper around get/set_stroke_extension('scale')
+    These wrap get/set/delete_stroke_extension(), and raise AttributeError if the
+    stroke doesn't have them:
+      .flags          Bitfield. 0x2 means the stroke continues the previous stroke's group
+                      for undo purposes, eg because it was drawn by a mirror.
+      .scale          Size of the player when making this stroke
+      .group          Id of the group of strokes that this is selected with
+      .seed           Random seed used by the brush
+      .layer          Index into Tilt.metadata['Layers']; 0 is the main layer
+      .symmetry_group           1-based index into Sketch.symmetry.group_mirrors
+      .symmetry_pointer_index   Which of the mirror's pointers drew the stroke
+      .control_point_colors     A tilt.ControlPointColors, or bytes if it's in an
+                                unrecognized format
 
     Also see has_stroke_extension(), get_stroke_extension(), set_stroke_extension()."""
 
@@ -462,7 +668,7 @@ class Stroke(object):
         for attr in ('brush_idx', 'brush_color', 'brush_size', 'stroke_mask', 'cp_mask',
                      'stroke_ext_writer', 'stroke_ext_lookup', 'cp_ext_writer', 'cp_ext_lookup'):
             setattr(inst, attr, getattr(self, attr))
-        inst.extension = list(self.extension)
+        inst.extension = copy.deepcopy(self.extension)
         inst.controlpoints = list(self.controlpoints)
         return inst
 
@@ -479,24 +685,23 @@ class Stroke(object):
             _make_cp_ext_reader(self.cp_mask)
 
         (num_cp,) = b.unpack("<i")
-        assert num_cp < 10000, num_cp
+        if num_cp < 0:
+            raise BadTilt('Bad control point count %s' % num_cp)
 
         # Read the raw data up front, but parse it lazily
         bytes_per_cp = 4 * (3 + 4 + len(self.cp_ext_lookup))
-        self._controlpoints = (cp_ext_reader, num_cp, b.inf.read(num_cp * bytes_per_cp))
+        self._controlpoints = (cp_ext_reader, num_cp, b.read(num_cp * bytes_per_cp))
 
     @memoized_property
     def controlpoints(self):
         (cp_ext_reader, num_cp, raw_data) = self.__dict__.pop('_controlpoints')
-        b = binfile(StringIO(raw_data))
+        b = binfile(BytesIO(raw_data))
         return [ControlPoint.from_file(b, cp_ext_reader) for i in range(num_cp)]
 
     def has_stroke_extension(self, name):
         """Returns true if this stroke has the requested extension data.
 
-        The current stroke extensions are:
-          scale     Non-negative float. The size of the player when making this stroke.
-                    Multiply this by the brush size to get a true stroke size."""
+        See the class documentation for the current stroke extensions."""
         return name in self.stroke_ext_lookup
 
     def get_stroke_extension(self, name):
@@ -552,7 +757,7 @@ class Stroke(object):
         All control points in a stroke are guaranteed to use the same set of extensions.
 
         The current control point extensions are:
-          timestamp         In seconds
+          timestamp         In milliseconds
           pressure          From 0 to 1"""
         return name in self.cp_ext_lookup
 

@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""This is sample Python 2.7 code that uses the openbrush.tilt module
+"""This is sample code that uses the openbrush.tilt module
 to view raw Tilt Brush data."""
 
 import os
@@ -52,6 +52,14 @@ def dump_sketch(sketch):
         print("%3d: " % i, end=' ')
         dump_stroke(stroke)
 
+    if sketch.symmetry is not None:
+        for (i, mirror) in enumerate(sketch.symmetry.mirrors, 1):
+            print("Mirror %d: %s  groups:%d%s" % (
+                i, mirror.guid, sketch.symmetry.group_mirrors.count(i),
+                '  (active)' if i == sketch.symmetry.active_mirror else ''))
+    if sketch.trailing_data:
+        print("Unrecognized trailing data: %d bytes" % len(sketch.trailing_data))
+
 
 def dump_stroke(stroke):
     """Prints out some information about the stroke."""
@@ -73,19 +81,25 @@ def dump_stroke(stroke):
         group = '--'
 
     if 'seed' in stroke.stroke_ext_lookup:
-        seed = '%08x' % stroke.extension[stroke.stroke_ext_lookup['seed']]
+        seed = '%08x' % (0xffffffff & stroke.extension[stroke.stroke_ext_lookup['seed']])
     else:
         seed = '-none-'
 
-    print("B:%2d  S:%.3f  C:#%02X%02X%02X g:%2s s:%8s %s  [%4d]" % (
+    extras = ''
+    if stroke.has_stroke_extension('symmetry_group'):
+        extras += '  sym:%d/%d' % (stroke.symmetry_group, getattr(stroke, 'symmetry_pointer_index', -1))
+    if stroke.has_stroke_extension('control_point_colors'):
+        extras += '  +colors'
+
+    print("B:%2d  S:%.3f  C:#%02X%02X%02X g:%2s l:%2s s:%8s %s  [%4d]%s" % (
         stroke.brush_idx, stroke.brush_size * scale,
         int(stroke.brush_color[0] * 255),
         int(stroke.brush_color[1] * 255),
         int(stroke.brush_color[2] * 255),
         # stroke.brush_color[3],
-        group, seed,
+        group, getattr(stroke, 'layer', '--'), seed,
         start_ts,
-        len(stroke.controlpoints)))
+        len(stroke.controlpoints), extras))
 
 
 def main():
